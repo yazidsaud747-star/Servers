@@ -5,15 +5,18 @@ const cors = require('cors');
 
 const app = express();
 app.use(cors());
-app.get('/', (_req, res) => res.status(200).send('Saqr Al-Jaw Multiplayer Server is LIVE'));
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: '*', methods: ['GET', 'POST'] }
+  cors: { origin: '*', methods: ['GET', 'POST'] },
+  pingInterval: 20000,
+  pingTimeout: 30000,          // تحمّل ضعف شبكة الجوال
+  maxHttpBufferSize: 1e5
 });
 
 const rooms = new Map();
-const normCode = (c) => String(c || '').trim().toUpperCase();
+const MAX_PLAYERS = 4;
+const EMPTY_ROOM_MS = 90000;   // الغرفة الفاضية تنتظر رجوع اللاعبين
 
 function makeCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -22,145 +25,123 @@ function makeCode() {
   return rooms.has(code) ? makeCode() : code;
 }
 
-function roomSnapshot(room) {
+function makePlayer(id, data, slot) {
   return {
-    roomCode: room.code,
-    hostId: room.hostId,
-    mapId: room.mapId,
-    spawnAirport: room.spawnAirport,
-    mode: room.mode,
-    started: room.started,
-    players: Array.from(room.players.values())
+    id,
+    name: String(data.name || 'طيار').slice(0, 20),
+    aircraft: String(data.aircraft || 'F-15').slice(0, 30),
+    slot, hp: 100, pos: [0, 0, 0], quat: [0, 0, 0, 1], vel: [0, 0, 0],
+    throttle: 0, gear: true, cobra: false
   };
 }
 
+const obj = (x) => (x && typeof x === 'object' ? x : {});
+
+app.get('/', (_, res) => res.status(200).send('Saqr Al-Jaw Multiplayer Server is running.'));
+app.get('/health', (_, res) => res.status(200).json({ ok: true, rooms: rooms.size }));
+
 io.on('connection', (socket) => {
-  function handleCreate(data = {}) {
-    const code = normCode(data.roomCode) || makeCode();
-    const room = {
-      code,
-      hostId: socket.id,
-      mapId: data.mapId || 'metro_airports',
-      spawnAirport: data.spawnAirport || 'A',
-      mode: data.mode || 'pvp',
-      started: false,
-      players: new Map()
-    };
-    room.players.set(socket.id, {
-      id: socket.id,
-      name: data.name || 'طيار (المضيف)',
-      jet: data.jet || 'F-16',
-      mapId: room.mapId,
-      spawnAirport: room.spawnAirport,
-      isHost: true
-    });
-    rooms.set(code, room);
-    socket.join(code);
-    socket.data.roomCode = code;
+  let currentRoom = null;
+  const getRoom = () => rooms.get(currentRoom);
 
-    const snap = roomSnapshot(room);
-    socket.emit('roomCreated', snap);
-    io.to(code).emit('roomUpdate', snap);
-  }
-
-  function handleJoin(data = {}) {
-    const code = normCode(data.roomCode);
-    const room = rooms.get(code);
-    if (!room) {
-      socket.emit('roomError', { message: 'الغرفة غير موجودة' });
-      return;
-    }
-    if (room.players.size >= 4 && !room.players.has(socket.id)) {
-      socket.emit('roomError', { message: 'الغرفة ممتلئة' });
-      return;
-    }
-
-    room.players.set(socket.id, {
-      id: socket.id,
-      name: data.name || 'لاعب',
-      jet: data.jet || 'F-16',
-      mapId: room.mapId,
-      spawnAirport: data.spawnAirport || 'B',
-      isHost: socket.id === room.hostId
-    });
-    socket.join(code);
-    socket.data.roomCode = code;
-
-    const snap = roomSnapshot(room);
-    socket.emit('roomJoined', snap);
-    io.to(code).emit('roomUpdate', snap);
-  }
-
-  function handleSelectMap(data = {}) {
-    const code = normCode(data.roomCode || socket.data.roomCode);
-    const room = rooms.get(code);
-    if (!room) return;
-    if (data.mapId) room.mapId = data.mapId;
-    if (data.spawnAirport) room.spawnAirport = data.spawnAirport;
-    const snap = roomSnapshot(room);
-    io.to(code).emit('mapSelected', { mapId: room.mapId, spawnAirport: room.spawnAirport });
-    io.to(code).emit('roomUpdate', snap);
-  }
-
-  function handleStart(data = {}) {
-    const code = normCode(data.roomCode || socket.data.roomCode);
-    const room = rooms.get(code);
-    if (!room) return;
-    if (data.mapId) room.mapId = data.mapId;
-    if (data.spawnAirport) room.spawnAirport = data.spawnAirport;
-    if (data.mode) room.mode = data.mode;
-    room.started = true;
-
-    const payload = {
-      roomCode: code,
-      mapId: room.mapId,
-      spawnAirport: room.spawnAirport,
-      mode: room.mode,
-      players: Array.from(room.players.values())
-    };
-    io.to(code).emit('matchStarted', payload);
-    io.to(code).emit('match_started', payload);
-    io.to(code).emit('gameStarted', payload);
-    io.to(code).emit('game_started', payload);
-  }
-
-  socket.on('createRoom', handleCreate);
-  socket.on('create_room', handleCreate);
-  socket.on('joinRoom', handleJoin);
-  socket.on('join_room', handleJoin);
-
-  socket.on('selectMap', handleSelectMap);
-  socket.on('select_map', handleSelectMap);
-
-  socket.on('startMatch', handleStart);
-  socket.on('start_match', handleStart);
-  socket.on('startGame', handleStart);
-  socket.on('start_game', handleStart);
-
-  socket.on('playerState', (state = {}) => {
-    const code = normCode(state.roomCode || socket.data.roomCode);
-    if (!code) return;
-    socket.to(code).emit('playerState', { ...state, id: socket.id });
-  });
-
-  socket.on('disconnect', () => {
-    const code = socket.data.roomCode;
-    const room = code ? rooms.get(code) : null;
+  function leave() {
+    const code = currentRoom;
+    const room = getRoom();
+    currentRoom = null;
     if (!room) return;
     room.players.delete(socket.id);
+    socket.leave(code);
+    socket.to(code).emit('playerLeft', { id: socket.id });
+
     if (room.players.size === 0) {
-      rooms.delete(code);
+      room.timer = setTimeout(() => rooms.delete(code), EMPTY_ROOM_MS);
       return;
     }
     if (room.hostId === socket.id) {
-      const nextHost = room.players.keys().next().value;
-      room.hostId = nextHost;
-      const p = room.players.get(nextHost);
-      if (p) p.isHost = true;
+      room.hostId = room.players.keys().next().value;
+      io.to(code).emit('hostChanged', { hostId: room.hostId });
     }
-    io.to(code).emit('roomUpdate', roomSnapshot(room));
+  }
+
+  function enter(code, room, data) {
+    clearTimeout(room.timer);
+    const used = new Set([...room.players.values()].map((p) => p.slot));
+    let slot = 0;
+    while (used.has(slot)) slot++;
+    const player = makePlayer(socket.id, data, slot);
+    room.players.set(socket.id, player);
+    if (!room.players.has(room.hostId)) room.hostId = socket.id;
+    currentRoom = code;
+    socket.join(code);
+    return player;
+  }
+
+  const reply = (cb, room, code, player) => {
+    if (typeof cb !== 'function') return;
+    cb({ ok: true, code, mapSeed: room.mapSeed, slot: player.slot, started: room.started, players: [...room.players.values()] });
+  };
+
+  const startPayload = (room, code) => ({
+    roomCode: code, mapSeed: room.mapSeed, mapId: room.mapId, mode: room.mode, pvp: true
   });
+
+  socket.on('createRoom', (data, cb) => {
+    leave();
+    const code = makeCode();
+    const room = { hostId: socket.id, mapSeed: Math.floor(Math.random() * 1e6), mapId: 0, mode: 'pvp', started: false, players: new Map() };
+    rooms.set(code, room);
+    reply(cb, room, code, enter(code, room, obj(data)));
+  });
+
+  socket.on('joinRoom', (data, cb) => {
+    const d = obj(data);
+    const code = String(d.code || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    const fail = (error) => typeof cb === 'function' && cb({ ok: false, error });
+    if (!room) return fail('الغرفة غير موجودة');
+    if (code !== currentRoom) {
+      if (room.players.size >= MAX_PLAYERS) return fail('الغرفة ممتلئة');
+      leave();
+    }
+    const player = room.players.get(socket.id) || enter(code, room, d);
+    socket.to(code).emit('playerJoined', player);
+    reply(cb, room, code, player);
+    if (room.started) socket.emit('matchStarted', startPayload(room, code)); // اللي دخل متأخر
+  });
+
+  socket.on('startMatch', (data) => {
+    const room = getRoom();
+    if (!room || room.hostId !== socket.id) return;
+    const d = obj(data);
+    room.started = true;
+    room.mode = String(d.mode || 'pvp').slice(0, 20);
+    room.mapId = Number(d.mapId) || room.mapId;
+    io.to(currentRoom).emit('matchStarted', startPayload(room, currentRoom));
+  });
+
+  socket.on('state', (s) => {
+    const p = getRoom()?.players.get(socket.id);
+    if (!p || !s || typeof s !== 'object') return;
+    for (const k of ['pos', 'quat', 'vel']) if (Array.isArray(s[k])) p[k] = s[k];
+    if (typeof s.hp === 'number') p.hp = s.hp;
+    socket.to(currentRoom).volatile.emit('playerState', { ...s, id: socket.id });
+  });
+
+  for (const [inEv, outEv] of [
+    ['fireWeapon', 'playerFire'],
+    ['flare', 'playerFlare'],
+    ['hit', 'playerHit'],
+    ['explode', 'playerExplode'],
+    ['respawn', 'playerRespawn']
+  ]) {
+    socket.on(inEv, (payload) => {
+      if (!currentRoom) return;
+      socket.to(currentRoom).emit(outEv, { ...obj(payload), id: socket.id });
+    });
+  }
+
+  socket.on('disconnect', leave);
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log('Server running on port', PORT));
+server.listen(PORT, () => console.log(`Saqr Al-Jaw server listening on port ${PORT}`));
